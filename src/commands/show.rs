@@ -15,8 +15,8 @@ use crate::squads::{
 };
 use crate::utils::*;
 use crate::verification::{
-    expected_signers, is_autonomous, is_rekeyed, known_signer_name, member_set_warnings_for,
-    multisig_safety_warnings, program_warnings, resolve_cluster, verify_feature_gate,
+    classify_feature_account, expected_signers, is_autonomous, is_rekeyed, known_signer_name,
+    member_set_warnings_for, multisig_safety_warnings, program_warnings, resolve_cluster,
     verify_squads_program, FeatureGateStatus,
 };
 use colored::*;
@@ -37,7 +37,7 @@ pub fn show_command(
     // by the prompt below. Nothing downstream re-validates a string.
     let address = match address {
         Some(address) => address,
-        None => validate_pubkey_with_retry("Enter the feature gate multisig address:")?,
+        None => validate_pubkey_with_retry("Enter the multisig address:")?,
     };
     let rpc_url = match network {
         Some(arg) => resolve_network_arg(config, &arg)?,
@@ -71,10 +71,7 @@ fn show_multisig(
     let multisig = fetch_squads_multisig(&rpc_client, &multisig_pubkey, "multisig")?;
     let vault0 = get_vault_pda(&multisig_pubkey, 0).0;
 
-    // Classify every transaction up front: it feeds the proposals table and
-    // tells us what this multisig is. A parent (voting) multisig's proposals
-    // wrap actions on child multisigs; a feature gate multisig's proposals
-    // act on the feature account.
+    // Classify the proposals without assigning a permanent role to the multisig.
     // transaction_index is unbounded remote data and the PDA binding does not
     // constrain it, so cap the sweep instead of allocating and fetching per the
     // endpoint's count. Same window the interactive picker uses.
@@ -92,7 +89,7 @@ fn show_multisig(
         .collect();
     let looks_like_parent = kinds
         .iter()
-        .any(|kind| matches!(kind, ProposalKind::ChildAction));
+        .any(|kind| matches!(kind, ProposalKind::ChildAction(_)));
 
     println!();
     // Always sweep the endpoint being inspected. Reading proposals from it but
@@ -105,30 +102,22 @@ fn show_multisig(
     }
     let mut network_multisigs: Vec<(&str, Multisig)> = Vec::new();
 
+    Output::header(&format!("📋 Squads Multisig {multisig_pubkey}"));
     if looks_like_parent {
-        Output::header(&format!("📋 Squads Multisig {multisig_pubkey}"));
-        Output::info(
-            "This looks like a parent (voting) multisig: its proposals act on child multisigs.",
-        );
-        Output::field(
-            "Voting identity (vault 0)",
-            &format!("{vault0} (appears as a member on child multisigs)"),
-        );
-    } else {
-        Output::header(&format!("📋 Feature Gate Multisig {multisig_pubkey}"));
-        Output::field("Feature gate (vault 0)", &vault0.to_string());
+        Output::info("This multisig has proposals that act on child multisigs.");
     }
+    Output::field("Vault 0", &vault0.to_string());
 
-    // One sweep for both layouts. Keeping it out of the branch above means vault
-    // 0's on-chain state is always reported: the parent layout is chosen by a
-    // heuristic any member can trip with a single unapproved proposal, and it
-    // used to suppress this line entirely.
+    // Always report vault state, even when a proposal suggests a parent role.
     let mut states: Vec<String> = Vec::new();
     let mut unreadable: Vec<&str> = Vec::new();
     for url in &networks {
         let client = create_rpc_client(url);
-        let state = match verify_feature_gate(&client, &multisig_pubkey) {
-            Ok(v) => feature_status_label(&v.status),
+        let state = match client.get_account_with_commitment(&vault0, client.commitment()) {
+            Ok(response) => match response.value {
+                Some(account) => vault_status_label(&account.owner, &account.data),
+                None => "Unallocated".to_string(),
+            },
             Err(_) => "unreachable".to_string(),
         };
         states.push(format!("{}: {}", get_network_display(url), state));
@@ -145,12 +134,7 @@ fn show_multisig(
             }
         }
     }
-    let state_label = if looks_like_parent {
-        "Vault 0 state"
-    } else {
-        "Feature state"
-    };
-    Output::field(state_label, &states.join(" | "));
+    Output::field("Vault 0 state", &states.join(" | "));
 
     let voting_members = multisig
         .members
@@ -270,12 +254,14 @@ fn show_multisig(
     offer_detail_drilldown(&rpc_client, &multisig_pubkey, &multisig)
 }
 
-fn feature_status_label(status: &FeatureGateStatus) -> String {
-    match status {
-        FeatureGateStatus::Fresh => "Fresh (not activated)".to_string(),
-        FeatureGateStatus::Pending => "Pending activation".to_string(),
-        FeatureGateStatus::Activated { slot } => format!("Activated (slot {slot})"),
-        FeatureGateStatus::Unexpected { .. } => "Unexpected state".to_string(),
+fn vault_status_label(owner: &Pubkey, data: &[u8]) -> String {
+    match classify_feature_account(owner, data) {
+        FeatureGateStatus::Fresh => "System-owned".to_string(),
+        FeatureGateStatus::Pending => "Feature gate pending activation".to_string(),
+        FeatureGateStatus::Activated { slot } => format!("Feature gate activated at slot {slot}"),
+        FeatureGateStatus::Unexpected { owner, data_len } => {
+            format!("Owner {owner} ({data_len} bytes)")
+        }
     }
 }
 
@@ -300,7 +286,7 @@ fn display_proposals_summary(
         #[tabled(rename = "#")]
         index: u64,
         #[tabled(rename = "Kind")]
-        kind: &'static str,
+        kind: String,
         #[tabled(rename = "Status")]
         status: String,
         #[tabled(rename = "Approvals")]
@@ -322,10 +308,13 @@ fn display_proposals_summary(
     let reject_cutoff = voting_members.saturating_sub(approve_cutoff) + 1;
 
     let mut rows = Vec::new();
-    for index in listed_indices(multisig.transaction_index) {
+    for (position, index) in listed_indices(multisig.transaction_index)
+        .into_iter()
+        .enumerate()
+    {
         let kind = kinds
-            .get(index as usize - 1)
-            .map_or("Unknown", |k| k.label());
+            .get(position)
+            .map_or_else(|| "Unknown".to_string(), |k| k.description());
         let proposal = fetch_proposal(rpc_client, multisig_pubkey, index).ok();
         let (status, approvals, rejections, updated) = match proposal {
             Some(p) => (
@@ -1028,6 +1017,25 @@ fn fetch_and_display_proposal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_confirmed_feature_accounts_get_feature_labels() {
+        use crate::feature_gate_program::{FEATURE_ACCOUNT_SIZE, FEATURE_GATE_PROGRAM_ID};
+        let system = solana_system_interface::program::ID;
+        assert_eq!(vault_status_label(&system, &[]), "System-owned");
+        let mut data = [0; FEATURE_ACCOUNT_SIZE];
+        assert_eq!(
+            vault_status_label(&FEATURE_GATE_PROGRAM_ID, &data),
+            "Feature gate pending activation"
+        );
+        data[0] = 1;
+        data[1] = 42;
+        assert_eq!(
+            vault_status_label(&FEATURE_GATE_PROGRAM_ID, &data),
+            "Feature gate activated at slot 42"
+        );
+        assert!(!vault_status_label(&Pubkey::new_unique(), &data).contains("Feature gate"));
+    }
 
     /// `transaction_index` is unbounded remote data and the PDA binding does not
     /// constrain it, so it must never size an allocation or drive one network

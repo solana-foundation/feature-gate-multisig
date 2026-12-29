@@ -1,13 +1,14 @@
+use super::upgrade::UpgradeRequest;
 use crate::commands::proposal::{
-    describe_transaction, proposal_status_label, unverifiable_proposal_error, ProposalKind,
+    describe_transaction, proposal_status_label, run_proposal, Intent, ProposalKind,
 };
 use crate::commands::{
-    check_signer_command, config_command, create_command, proposal_command, show_command,
-    verify_command, ProposalCommand, ProposalCommandArgs, TransactionKind,
+    check_signer_command, config_command, create_command, show_command, verify_command,
+    ProposalCommand, TransactionKind,
 };
 use crate::output::Output;
 use crate::provision::{create_rpc_client, fetch_proposal, fetch_squads_multisig};
-use crate::squads::{get_vault_pda, ProposalStatus};
+use crate::squads::ProposalStatus;
 use crate::utils::*;
 use eyre::Result;
 use inquire::{Confirm, Select, Text};
@@ -24,11 +25,11 @@ pub fn interactive_mode() -> Result<()> {
     loop {
         let options = vec![
             "Create new feature gate multisig",
-            "Show feature gate multisig details",
+            "Show multisig details",
             "Verify feature gate multisig",
             "Check signer (signs nothing)",
             "Show configuration",
-            "Proposal Actions (Approve/Reject/Execute/Rekey/Revoke)",
+            "Proposal Actions (Create/Approve/Reject/Execute)",
             "Exit",
         ];
 
@@ -42,13 +43,13 @@ pub fn interactive_mode() -> Result<()> {
         let result = match choice {
             "Create new feature gate multisig" => prompt_for_fee_payer_path(&config)
                 .and_then(|path| create_command(&mut config, None, Some(path))),
-            "Proposal Actions (Approve/Reject/Execute/Rekey/Revoke)" => {
+            "Proposal Actions (Create/Approve/Reject/Execute)" => {
                 handle_proposal_action(&config, &mut last_multisig)
             }
             // Both commands prompt for the address themselves, with the same
             // retry-on-typo loop, so there is one place that turns text into a
             // key rather than one per entry point.
-            "Show feature gate multisig details" => show_command(&config, None, None, None),
+            "Show multisig details" => show_command(&config, None, None, None),
             "Verify feature gate multisig" => verify_command(&config, None),
             "Check signer (signs nothing)" => handle_check_signer(&config, &last_multisig),
             "Show configuration" => config_command(&config),
@@ -111,12 +112,9 @@ fn is_prompt_cancellation(error: &eyre::Report) -> bool {
 fn handle_proposal_action(config: &Config, last_multisig: &mut Option<String>) -> Result<()> {
     println!("In the current setup, only the fee payer keypair is used for transactions, hence for EOA voting fee payer = voting account. For multisig setup, the fee payer needs to be a member of the parent multisig.\n");
 
-    let multisig = prompt_for_pubkey_with_default(
-        "Enter the feature gate multisig address:",
-        last_multisig.as_deref(),
-    )?;
+    let multisig =
+        prompt_for_pubkey_with_default("Enter the multisig address:", last_multisig.as_deref())?;
     *last_multisig = Some(multisig.to_string());
-    let feature_gate_id = get_vault_pda(&multisig, 0).0;
 
     // Pick the network once up front: the proposal picker queries it, and the
     // single-network config makes the downstream flows skip their own prompt.
@@ -130,7 +128,7 @@ fn handle_proposal_action(config: &Config, last_multisig: &mut Option<String>) -
 
     // Name the kinds inline: Revoke and Rekey are only reachable through Create,
     // and a bare "Create" gave no hint that they exist.
-    const CREATE: &str = "Create (Activate / Revoke / Rekey)";
+    const CREATE: &str = "Create (Activate / Revoke / Rekey / Upgrade)";
     let action_options = vec![CREATE, "Approve", "Reject", "Execute", "Cancel"];
     let action_choice: &str = Select::new("Select action:", action_options).prompt()?;
     if action_choice == "Cancel" {
@@ -139,11 +137,11 @@ fn handle_proposal_action(config: &Config, last_multisig: &mut Option<String>) -
 
     // Create picks a kind (nothing exists to infer from); the other actions pick
     // a live proposal, and its kind comes from the on-chain transaction shape.
-    let (command, kind, index) = if action_choice == CREATE {
+    let (command, intent, index) = if action_choice == CREATE {
         let Some(kind) = prompt_for_transaction_kind()? else {
             return Ok(());
         };
-        (ProposalCommand::Propose, kind, None)
+        (ProposalCommand::Propose, Some(kind), None)
     } else {
         let command = match action_choice {
             "Approve" => ProposalCommand::Approve,
@@ -153,34 +151,27 @@ fn handle_proposal_action(config: &Config, last_multisig: &mut Option<String>) -
         };
 
         let (index, proposal_kind) = prompt_for_proposal_index(&rpc_client, &multisig, command)?;
-        // Nothing could be established about an Unknown proposal, and the flow
-        // below refuses it anyway - so say so here rather than walking the user
-        // through choosing a type for a proposal that cannot be acted on.
-        if proposal_kind.is_unverifiable() {
-            return Err(unverifiable_proposal_error(index));
-        }
-        let kind = match proposal_kind.transaction_kind() {
-            Some(kind) => kind,
-            // Not a shape this tool creates; the user has to say how to route it.
-            None => {
-                Output::warning(
-                    "Could not classify this proposal from its on-chain transaction; select its type:",
-                );
-                let Some(kind) = prompt_for_transaction_kind()? else {
-                    return Ok(());
-                };
-                kind
+        proposal_kind.check_action(command, index)?;
+        let intent = match proposal_kind.transaction_kind() {
+            Some(TransactionKind::Upgrade(upgrade)) => {
+                let rejecting = proposal_kind.is_rejection(command);
+                Some(prompt_upgrade(Some(upgrade.buffer), rejecting)?)
             }
+            kind => kind.map(Intent::Feature),
+        };
+        let target = match proposal_kind {
+            ProposalKind::ChildAction(_) => format!("parent multisig {multisig}"),
+            _ => format!("multisig {multisig}"),
         };
 
         // Name the endpoint: the same governance address exists on several
         // clusters, so which one is being signed against is part of the decision.
         let confirmed = Confirm::new(&format!(
-            "You're about to {} proposal #{} ({}) on feature gate {} via {} ({}). Continue?",
+            "You're about to {} proposal #{} ({}) on {} via {} ({}). Continue?",
             action_choice.to_lowercase(),
             index,
-            proposal_kind.label(),
-            feature_gate_id,
+            proposal_kind.description(),
+            target,
             get_network_display(&rpc_url),
             rpc_url,
         ))
@@ -190,7 +181,7 @@ fn handle_proposal_action(config: &Config, last_multisig: &mut Option<String>) -
             return Ok(());
         }
 
-        (command, kind, Some(index))
+        (command, intent, Some(index))
     };
 
     // Prompt with the saved default pre-filled (editable), and pass the key
@@ -199,22 +190,21 @@ fn handle_proposal_action(config: &Config, last_multisig: &mut Option<String>) -
 
     // Same entry point as the CLI subcommands; the fee payer resolves from the
     // saved config default, prompting only when absent.
-    proposal_command(
+    run_proposal(
         &network_config,
         command,
-        ProposalCommandArgs {
-            multisig,
-            kind,
-            voting_key: Some(voting_key),
-            keypair: None,
-            index,
-        },
+        multisig,
+        intent,
+        Some(voting_key),
+        None,
+        index,
     )
 }
 
 /// Ask which kind of transaction to work with. Returns None on cancel.
-fn prompt_for_transaction_kind() -> Result<Option<TransactionKind>> {
+fn prompt_for_transaction_kind() -> Result<Option<Intent>> {
     let options = vec![
+        "Upgrade Program",
         "Activate Feature Gate",
         "Revoke Feature Gate",
         "Rekey Multisig (this will brick the multisig)",
@@ -222,11 +212,37 @@ fn prompt_for_transaction_kind() -> Result<Option<TransactionKind>> {
     ];
     let choice: &str = Select::new("Select transaction type:", options).prompt()?;
     Ok(match choice {
-        "Activate Feature Gate" => Some(TransactionKind::Activate),
-        "Revoke Feature Gate" => Some(TransactionKind::Revoke),
-        "Rekey Multisig (this will brick the multisig)" => Some(TransactionKind::Rekey),
+        "Upgrade Program" => Some(prompt_upgrade(None, false)?),
+        "Activate Feature Gate" => Some(Intent::Feature(TransactionKind::Activate)),
+        "Revoke Feature Gate" => Some(Intent::Feature(TransactionKind::Revoke)),
+        "Rekey Multisig (this will brick the multisig)" => {
+            Some(Intent::Feature(TransactionKind::Rekey))
+        }
         _ => None,
     })
+}
+
+fn prompt_upgrade(buffer: Option<Pubkey>, rejecting: bool) -> Result<Intent> {
+    let program = prompt_for_pubkey("Expected program ID:")?;
+    let buffer = match buffer {
+        Some(buffer) => buffer,
+        None => prompt_for_pubkey("Prepared buffer address:")?,
+    };
+    let sha256 = if rejecting {
+        None
+    } else {
+        Some(
+            Text::new("Expected program SHA-256 (solana-verify get-executable-hash):")
+                .prompt()?
+                .trim()
+                .to_owned(),
+        )
+    };
+    Ok(Intent::Upgrade(UpgradeRequest {
+        program,
+        buffer: Some(buffer),
+        sha256,
+    }))
 }
 
 /// Whether `action` can still be performed on a proposal, given its status and
@@ -246,7 +262,7 @@ pub(crate) fn is_actionable(
         }
         ProposalCommand::Execute => {
             matches!(status, ProposalStatus::Approved { .. })
-                && (index > stale_index || !matches!(kind, ProposalKind::Rekey))
+                && (index > stale_index || !kind.is_config_transaction())
         }
         ProposalCommand::Propose => true,
     }
@@ -312,20 +328,22 @@ fn prompt_for_proposal_index(
             }
         };
         let kind = describe_transaction(rpc_client, multisig, index);
-        if !is_actionable(
-            action,
-            &proposal.status,
-            kind,
-            index,
-            ms.stale_transaction_index,
-        ) {
+        if kind.check_action(action, index).is_err()
+            || !is_actionable(
+                action,
+                &proposal.status,
+                kind,
+                index,
+                ms.stale_transaction_index,
+            )
+        {
             skipped += 1;
             continue;
         }
         entries.push((index, kind));
         options.push(format!(
             "#{index} - {} - {} - {} approval(s), {} rejection(s)",
-            kind.label(),
+            kind.description(),
             proposal_status_label(&proposal.status),
             proposal.approved.len(),
             proposal.rejected.len(),
@@ -334,7 +352,7 @@ fn prompt_for_proposal_index(
 
     if skipped > 0 {
         Output::info(&format!(
-            "Skipped {skipped} proposal(s) this action can no longer apply to (executed/rejected/cancelled/stale)."
+            "Skipped {skipped} proposal(s) unavailable for this action."
         ));
     }
 
@@ -452,12 +470,14 @@ mod tests {
             2,
             2
         ));
-        assert!(!is_actionable(
-            ProposalCommand::Execute,
-            &approved,
-            ProposalKind::Rekey,
-            2,
-            2
-        ));
+        for kind in [ProposalKind::Rekey, ProposalKind::ConfigChange] {
+            assert!(!is_actionable(
+                ProposalCommand::Execute,
+                &approved,
+                kind,
+                2,
+                2
+            ));
+        }
     }
 }
