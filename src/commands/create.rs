@@ -5,13 +5,12 @@ use crate::provision::{
     create_transaction_and_proposal_message,
 };
 use crate::squads::{get_proposal_pda, get_vault_pda, Member, Permissions};
+use crate::transaction;
 use crate::utils::*;
 use colored::*;
 use eyre::Result;
 use solana_keypair::Keypair;
-use solana_message::VersionedMessage;
 use solana_signer::Signer;
-use solana_transaction::versioned::VersionedTransaction;
 
 pub fn create_command(
     config: &mut Config,
@@ -28,6 +27,15 @@ pub fn create_command_with_deployments(
     config: &mut Config,
     threshold: Option<u16>,
     keypair_path: Option<String>,
+) -> Result<Vec<DeploymentResult>> {
+    create_with_key_generator(config, threshold, keypair_path, || Ok(Keypair::new()))
+}
+
+pub(crate) fn create_with_key_generator(
+    config: &mut Config,
+    threshold: Option<u16>,
+    keypair_path: Option<String>,
+    generate: impl FnOnce() -> Result<Keypair>,
 ) -> Result<Vec<DeploymentResult>> {
     println!(
         "{}",
@@ -49,9 +57,6 @@ pub fn create_command_with_deployments(
     // Create setup keypair (always separate from fee payer)
     let setup_keypair = Keypair::new();
     let setup_pubkey = setup_keypair.pubkey();
-
-    // Create a persistent create_key for all deployments
-    let create_key = Keypair::new();
 
     // Add contributor as a member with permission 1 (bitmask for Initiate only)
     members.insert(
@@ -76,6 +81,8 @@ pub fn create_command_with_deployments(
         check_fee_payer_balance_on_networks(&fee_payer_pubkey, &saved_networks, 0.05)?;
     }
 
+    // Generate once so every network gets the same multisig and vault addresses.
+    let create_key = generate()?;
     let deployments = if use_saved_networks && !saved_networks.is_empty() {
         deploy_to_saved_networks(
             &saved_networks,
@@ -139,7 +146,6 @@ fn deploy_to_single_network(
         create_key,
         members.to_vec(),
         threshold,
-        Some(crate::constants::DEFAULT_PRIORITY_FEE), // Priority fee
     )
     .map_err(|e| eyre::eyre!("Failed to create multisig: {}", e))?;
 
@@ -157,14 +163,9 @@ fn deploy_to_single_network(
         1,
         0,
         activation_message,
-        Some(crate::constants::DEFAULT_PRIORITY_FEE as u32),
-        Some(crate::constants::DEFAULT_COMPUTE_UNITS),
         blockhash,
     )?;
-    let transaction = VersionedTransaction::try_new(
-        VersionedMessage::V0(message),
-        &[fee_payer_signer, setup_keypair],
-    )?;
+    let transaction = transaction::sign(message, &[fee_payer_signer, setup_keypair])?;
     crate::provision::send_and_confirm_transaction(&transaction, &rpc_client)
         .map_err(|e| eyre::eyre!("Failed to create activation proposal: {}", e))?;
 

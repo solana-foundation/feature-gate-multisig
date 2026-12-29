@@ -16,13 +16,16 @@ mod feature_gate_program;
 mod output;
 mod provision;
 mod squads;
+mod transaction;
 mod utils;
+mod vanity;
 mod verification;
 
 use crate::commands::{
-    check_signer_command, config_command, create_command, interactive_mode, proposal_command,
-    show_command, verify_command, ProposalCommand, ProposalCommandArgs, TransactionKind,
+    check_signer_command, config_command, interactive_mode, proposal_command, show_command,
+    verify_command, ProposalCommand, ProposalCommandArgs, TransactionKind,
 };
+use crate::commands::{proposal::Intent, upgrade::UpgradeRequest};
 use crate::output::Output;
 use crate::utils::load_config;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -32,11 +35,9 @@ use solana_pubkey::Pubkey;
 
 #[derive(Parser)]
 #[command(name = "feature-gate-multisig-tool")]
+#[command(about = "Manage Solana feature gates and program upgrades with Squads multisigs")]
 #[command(
-    about = "A command-line tool for rapidly provisioning minimal Squads multisig setups specifically designed for Solana feature gate governance"
-)]
-#[command(
-    long_about = "This tool enables parties to create multisig wallets where the default vault address can be mapped to feature gate account addresses, allowing collective voting on whether new Solana features should be implemented.
+    long_about = "Manage Solana feature gates and upgrade programs from prepared loader-v3 buffers with Squads multisigs.
 
 Features:
 • 🚀 Rapid provisioning of Squads multisig wallets
@@ -64,7 +65,9 @@ enum Commands {
 • Multi-network deployment with consistent addresses
 • Comprehensive deployment summary
 
-The contributor key receives Initiate-only permissions, while additional members receive full permissions (Initiate, Vote, Execute)."
+The contributor key receives Initiate-only permissions, while additional members receive full permissions (Initiate, Vote, Execute).
+
+Vanity patterns are alternatives for each address. If you specify both addresses, each must match. Use PREFIX:SUFFIX to require both ends of one address."
     )]
     Create {
         #[arg(
@@ -81,8 +84,10 @@ The contributor key receives Initiate-only permissions, while additional members
             help = "Keypair file path for paying transaction fees (e.g., ~/.config/solana/id.json)"
         )]
         keypair: Option<String>,
+        #[command(flatten)]
+        vanity: vanity::VanityArgs,
     },
-    #[command(about = "Show feature multisig details for a given address")]
+    #[command(about = "Show multisig details for a given address")]
     #[command(
         long_about = "Display detailed information about an existing multisig wallet including member permissions, threshold settings, and network deployment status."
     )]
@@ -111,15 +116,15 @@ The contributor key receives Initiate-only permissions, while additional members
         #[arg(value_parser = crate::utils::parse_pubkey_arg, help = "The feature gate multisig address to verify")]
         address: Option<Pubkey>,
     },
-    #[command(about = "Create a proposal on a feature gate multisig")]
+    #[command(about = "Create a proposal on a Squads multisig")]
     #[command(
-        long_about = "Creates a new proposal on the feature gate multisig: activate or revoke the feature (vault transaction), or rekey the multisig (config transaction). Runs the feature-state pre-flight check and confirms before sending."
+        long_about = "Propose a feature activation, revocation, multisig rekey or program upgrade from an existing buffer."
     )]
     Propose {
         #[command(flatten)]
         args: ProposalActionArgs,
     },
-    #[command(about = "Approve a proposal on a feature gate multisig")]
+    #[command(about = "Approve a proposal on a Squads multisig")]
     Approve {
         #[command(flatten)]
         args: ProposalActionArgs,
@@ -129,7 +134,7 @@ The contributor key receives Initiate-only permissions, while additional members
         )]
         index: u64,
     },
-    #[command(about = "Reject a proposal on a feature gate multisig")]
+    #[command(about = "Reject a proposal on a Squads multisig")]
     Reject {
         #[command(flatten)]
         args: ProposalActionArgs,
@@ -139,7 +144,7 @@ The contributor key receives Initiate-only permissions, while additional members
         )]
         index: u64,
     },
-    #[command(about = "Execute an approved proposal on a feature gate multisig")]
+    #[command(about = "Execute an approved proposal on a Squads multisig")]
     Execute {
         #[command(flatten)]
         args: ProposalActionArgs,
@@ -194,10 +199,19 @@ The contributor key receives Initiate-only permissions, while additional members
 /// Arguments shared by the proposal subcommands (propose/approve/reject/execute).
 #[derive(Args)]
 struct ProposalActionArgs {
-    #[arg(long, value_parser = crate::utils::parse_pubkey_arg, help = "The feature gate multisig address")]
+    #[arg(long, value_parser = crate::utils::parse_pubkey_arg, help = "Squads multisig address")]
     multisig: Pubkey,
     #[arg(long, value_enum, help = "What the proposal does")]
     kind: KindArg,
+    /// Expected program ID for a loader-v3 upgrade
+    #[arg(long, value_parser = crate::utils::parse_pubkey_arg)]
+    program_id: Option<Pubkey>,
+    /// Prepared upgrade buffer controlled by vault 0 (required for propose)
+    #[arg(long, value_parser = crate::utils::parse_pubkey_arg)]
+    buffer: Option<Pubkey>,
+    /// Program hash from `solana-verify get-executable-hash <release.so>` (ignores trailing zeros)
+    #[arg(long)]
+    sha256: Option<String>,
     #[arg(
         long,
         value_parser = crate::utils::parse_pubkey_arg,
@@ -231,16 +245,8 @@ enum KindArg {
     Revoke,
     /// Rekey the multisig (permanently disables voting)
     Rekey,
-}
-
-impl From<KindArg> for TransactionKind {
-    fn from(kind: KindArg) -> Self {
-        match kind {
-            KindArg::Activate => TransactionKind::Activate,
-            KindArg::Revoke => TransactionKind::Revoke,
-            KindArg::Rekey => TransactionKind::Rekey,
-        }
-    }
+    /// Upgrade an existing program from a loader-v3 buffer
+    Upgrade,
 }
 
 fn main() {
@@ -292,7 +298,11 @@ fn handle_command(command: Commands) -> Result<()> {
     let mut config = load_config()?;
 
     match command {
-        Commands::Create { threshold, keypair } => {
+        Commands::Create {
+            threshold,
+            keypair,
+            vanity,
+        } => {
             let threshold_option = threshold.and_then(|t| {
                 if t == 0 {
                     println!(
@@ -305,7 +315,14 @@ fn handle_command(command: Commands) -> Result<()> {
                 }
             });
 
-            create_command(&mut config, threshold_option, keypair)
+            let search = vanity.into_search()?;
+            commands::create::create_with_key_generator(
+                &mut config,
+                threshold_option,
+                keypair,
+                || search.generate(),
+            )
+            .map(|_| ())
         }
         Commands::Show {
             address,
@@ -339,21 +356,59 @@ fn run_proposal(
     args: ProposalActionArgs,
     index: Option<u64>,
 ) -> Result<()> {
-    if args.yes {
-        std::env::set_var(crate::utils::ASSUME_YES_ENV, "1");
-    }
     // --network narrows the config to one endpoint, so downstream flows use it
     // without prompting.
     let mut config = config.clone();
     if let Some(network) = &args.network {
         config.networks = vec![crate::utils::resolve_network_arg(&config, network)?];
     }
+    let kind = match args.kind {
+        KindArg::Activate => TransactionKind::Activate,
+        KindArg::Revoke => TransactionKind::Revoke,
+        KindArg::Rekey => TransactionKind::Rekey,
+        KindArg::Upgrade => {
+            eyre::ensure!(
+                !args.yes,
+                "Program upgrade actions require explicit confirmation. Remove --yes."
+            );
+            let program = args
+                .program_id
+                .ok_or_else(|| eyre::eyre!("--kind upgrade requires --program-id"))?;
+            if matches!(command, ProposalCommand::Propose) {
+                eyre::ensure!(
+                    args.buffer.is_some(),
+                    "Proposing an upgrade requires --buffer"
+                );
+            }
+            let request = UpgradeRequest {
+                program,
+                buffer: args.buffer,
+                sha256: args.sha256,
+            };
+            return crate::commands::proposal::run_proposal(
+                &config,
+                command,
+                args.multisig,
+                Some(Intent::Upgrade(request)),
+                args.voting_key,
+                args.keypair,
+                index,
+            );
+        }
+    };
+    eyre::ensure!(
+        args.program_id.is_none() && args.buffer.is_none() && args.sha256.is_none(),
+        "--program-id, --buffer and --sha256 are only valid with --kind upgrade"
+    );
+    if args.yes {
+        std::env::set_var(crate::utils::ASSUME_YES_ENV, "1");
+    }
     proposal_command(
         &config,
         command,
         ProposalCommandArgs {
             multisig: args.multisig,
-            kind: args.kind.into(),
+            kind,
             voting_key: args.voting_key,
             keypair: args.keypair,
             index,
