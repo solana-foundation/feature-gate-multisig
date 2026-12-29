@@ -12,6 +12,7 @@ use crate::squads::{
     PROGRAM_CONFIG_ACCOUNT_DISCRIMINATOR, PROPOSAL_ACCOUNT_DISCRIMINATOR,
     SQUADS_MULTISIG_PROGRAM_ID, VAULT_TRANSACTION_ACCOUNT_DISCRIMINATOR,
 };
+use crate::transaction;
 
 use crate::utils::{decode_permissions, get_network_display};
 use colored::Colorize;
@@ -19,12 +20,10 @@ use eyre::eyre;
 use indicatif::ProgressBar;
 use inquire::Confirm;
 use solana_commitment_config::CommitmentConfig;
-use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_hash::Hash;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
-use solana_message::v0::Message;
-use solana_message::{AddressLookupTableAccount, VersionedMessage};
+use solana_message::{v0, v1::Message, AddressLookupTableAccount};
 use solana_pubkey::Pubkey;
 use solana_rpc_client::rpc_client::RpcClient;
 use solana_rpc_client_api::client_error::{Error as ClientError, ErrorKind as ClientErrorKind};
@@ -188,7 +187,7 @@ pub fn find_multisig_for_feature_account(
                     solana_transaction_status_client_types::UiTransactionEncoding::Base64,
                 ),
                 commitment: Some(rpc_client.commitment()),
-                max_supported_transaction_version: Some(0),
+                max_supported_transaction_version: Some(1),
                 min_context_slot: None,
             },
         ) else {
@@ -238,7 +237,7 @@ pub fn build_squads_transaction_message(
     instructions: &[Instruction],
     address_lookup_table_accounts: &[AddressLookupTableAccount],
 ) -> eyre::Result<TransactionMessage> {
-    let compiled = Message::try_compile(
+    let compiled = v0::Message::try_compile(
         payer,
         instructions,
         address_lookup_table_accounts,
@@ -305,10 +304,40 @@ fn is_transient_rpc_error(err: &ClientError) -> bool {
     }
 }
 
+fn preflight_failure(err: &ClientError) -> Option<&str> {
+    match &*err.kind {
+        ClientErrorKind::RpcError(RpcError::RpcResponseError {
+            message,
+            data: RpcResponseErrorData::SendTransactionPreflightFailure(_),
+            ..
+        }) => Some(message),
+        _ => None,
+    }
+}
+
 pub fn send_and_confirm_transaction(
     transaction: &VersionedTransaction,
     rpc_client: &RpcClient,
 ) -> eyre::Result<String> {
+    send_and_confirm_with_slot(transaction, rpc_client).map(|(signature, _)| signature)
+}
+
+pub(crate) fn send_and_confirm_with_slot(
+    transaction: &VersionedTransaction,
+    rpc_client: &RpcClient,
+) -> eyre::Result<(String, u64)> {
+    send_and_confirm_with_timeout(
+        transaction,
+        rpc_client,
+        Duration::from_millis(CONFIRMATION_TIMEOUT_MS),
+    )
+}
+
+fn send_and_confirm_with_timeout(
+    transaction: &VersionedTransaction,
+    rpc_client: &RpcClient,
+    timeout: Duration,
+) -> eyre::Result<(String, u64)> {
     let config = RpcSendTransactionConfig {
         skip_preflight: false,
         preflight_commitment: Some(rpc_client.commitment().commitment),
@@ -317,8 +346,9 @@ pub fn send_and_confirm_transaction(
         ..Default::default()
     };
 
-    // Send, retrying only transient node/network errors. A preflight failure is a
-    // deterministic program error, so surface its logs and fail immediately.
+    // Send, retrying transient node/network errors. A failed simulation gets a few
+    // retries too: a node behind a load balancer may not have caught up with the
+    // blockhash or with an account the previous transaction created.
     let mut signature = None;
     let mut last_send_err = None;
     for attempt in 0..MAX_TX_RETRIES {
@@ -328,6 +358,17 @@ pub fn send_and_confirm_transaction(
                 break;
             }
             Err(err) => {
+                if let Some(reason) =
+                    preflight_failure(&err).filter(|_| attempt < MAX_PREFLIGHT_RETRIES)
+                {
+                    println!(
+                        "{}; retrying in case the RPC node is behind",
+                        crate::output::scrub(reason).bright_yellow()
+                    );
+                    let delay = BASE_RETRY_DELAY_MS * 2_u64.pow(attempt as u32);
+                    std::thread::sleep(Duration::from_millis(delay));
+                    continue;
+                }
                 if let ClientErrorKind::RpcError(RpcError::RpcResponseError {
                     data:
                         RpcResponseErrorData::SendTransactionPreflightFailure(
@@ -374,12 +415,24 @@ pub fn send_and_confirm_transaction(
     // Poll for confirmation until the timeout, tolerating transient polling errors.
     let confirmation_start = std::time::Instant::now();
     loop {
-        match rpc_client.get_signature_status(&signature) {
-            Ok(Some(Ok(()))) => return Ok(signature.to_string()),
-            Ok(Some(Err(e))) => {
-                return Err(eyre!("Transaction {} failed on-chain: {}", signature, e))
+        match rpc_client.get_signature_statuses(&[signature]) {
+            Ok(response) => {
+                // The RPC context slot may be later than the transaction's own slot.
+                match response.value.as_slice() {
+                    [Some(status)] if status.satisfies_commitment(rpc_client.commitment()) => {
+                        if let Some(e) = status.err.as_ref().or(status.status.as_ref().err()) {
+                            return Err(eyre!("Transaction {} failed on-chain: {}", signature, e));
+                        }
+                        return Ok((signature.to_string(), status.slot));
+                    }
+                    [_] => {}
+                    _ => {
+                        return Err(eyre!(
+                            "Invalid confirmation response for transaction {signature}"
+                        ))
+                    }
+                }
             }
-            Ok(None) => {}
             Err(err) if !is_transient_rpc_error(&err) => {
                 return Err(eyre!(
                     "Failed to confirm transaction {}: {}",
@@ -390,14 +443,14 @@ pub fn send_and_confirm_transaction(
             Err(_) => {}
         }
 
-        if confirmation_start.elapsed().as_millis() as u64 > CONFIRMATION_TIMEOUT_MS {
+        if confirmation_start.elapsed() >= timeout {
             // A timeout is not a rejection - the transaction may still land.
             // Rerunning blindly would allocate a second proposal at the next index.
             return Err(eyre!(
-                "Transaction {} was not confirmed within {}ms. It may still have landed: \
-                 check the signature before rerunning, or a repeat will create a duplicate.",
+                "Transaction {} was not confirmed within {}ms. It may still land. \
+                 Check the signature and on-chain state before retrying.",
                 signature,
-                CONFIRMATION_TIMEOUT_MS
+                timeout.as_millis()
             ));
         }
         std::thread::sleep(Duration::from_millis(CONFIRMATION_POLL_INTERVAL_MS));
@@ -469,7 +522,6 @@ pub fn create_multisig(
     create_key: &Keypair,
     members: Vec<Member>,
     threshold: u16,
-    priority_fee_lamports: Option<u64>,
 ) -> eyre::Result<(Pubkey, String)> {
     let multisig_address = crate::squads::get_multisig_pda(&create_key.pubkey()).0;
     let vault_address = get_vault_pda(&multisig_address, 0).0;
@@ -580,47 +632,38 @@ pub fn create_multisig(
     )?
     .treasury;
 
-    let message = Message::try_compile(
+    let message = transaction::compile(
         &transaction_creator,
-        &[
-            ComputeBudgetInstruction::set_compute_unit_limit(CREATE_MULTISIG_COMPUTE_UNITS),
-            ComputeBudgetInstruction::set_compute_unit_price(
-                priority_fee_lamports.unwrap_or(DEFAULT_PRIORITY_FEE),
-            ),
-            Instruction {
-                accounts: MultisigCreateV2Accounts {
-                    create_key: create_key.pubkey(),
-                    creator: transaction_creator,
-                    multisig: multisig_key.0,
-                    system_program: solana_system_interface::program::ID,
-                    program_config: program_config_pda.0,
-                    treasury,
-                }
-                .to_account_metas(),
-                data: MultisigCreateV2Data {
-                    args: MultisigCreateArgsV2 {
-                        config_authority: None,
-                        members,
-                        threshold,
-                        time_lock: 0,
-                        memo: None,
-                        rent_collector: None,
-                    },
-                }
-                .data()?,
-                program_id: SQUADS_MULTISIG_PROGRAM_ID,
-            },
-        ],
-        &[],
+        &[Instruction {
+            accounts: MultisigCreateV2Accounts {
+                create_key: create_key.pubkey(),
+                creator: transaction_creator,
+                multisig: multisig_key.0,
+                system_program: solana_system_interface::program::ID,
+                program_config: program_config_pda.0,
+                treasury,
+            }
+            .to_account_metas(),
+            data: MultisigCreateV2Data {
+                args: MultisigCreateArgsV2 {
+                    config_authority: None,
+                    members,
+                    threshold,
+                    time_lock: 0,
+                    memo: None,
+                    rent_collector: None,
+                },
+            }
+            .data()?,
+            program_id: SQUADS_MULTISIG_PROGRAM_ID,
+        }],
         blockhash,
+        transaction::CREATE_MULTISIG,
     )
     .map_err(|e| eyre::eyre!("Failed to compile message: {}", e))?;
 
-    let transaction = VersionedTransaction::try_new(
-        VersionedMessage::V0(message),
-        &[fee_payer_keypair, create_key as &dyn Signer],
-    )
-    .map_err(|e| eyre::eyre!("Failed to create transaction: {}", e))?;
+    let transaction = transaction::sign(message, &[fee_payer_keypair, create_key as &dyn Signer])
+        .map_err(|e| eyre::eyre!("Failed to create transaction: {}", e))?;
 
     let signature = send_and_confirm_transaction(&transaction, &rpc_client)?;
 
@@ -635,9 +678,7 @@ pub fn create_multisig(
     Ok((multisig_key.0, signature))
 }
 
-// Builds a vault-transaction-plus-proposal message; the wide signature mirrors the
-// distinct on-chain inputs (keys, indices, compute budget, blockhash) with no natural grouping.
-#[allow(clippy::too_many_arguments)]
+/// Build a vault transaction and its proposal in a single v1 message.
 pub fn create_transaction_and_proposal_message(
     fee_payer_pubkey: &Pubkey,
     contributor_pubkey: &Pubkey,
@@ -645,44 +686,35 @@ pub fn create_transaction_and_proposal_message(
     transaction_index: u64,
     vault_index: u8,
     transaction_message: TransactionMessage,
-    priority_fee: Option<u32>,
-    compute_unit_limit: Option<u32>,
     recent_blockhash: Hash,
 ) -> eyre::Result<(Message, Pubkey, Pubkey)> {
     let (transaction_pda, _transaction_bump) =
         get_transaction_pda(multisig_address, transaction_index);
     let (proposal_pda, _proposal_bump) = get_proposal_pda(multisig_address, transaction_index);
 
-    let mut instructions = Vec::new();
-
-    if let Some(microlamports) = priority_fee {
-        instructions.push(ComputeBudgetInstruction::set_compute_unit_price(
-            microlamports as u64,
-        ));
-    }
-
-    // Add compute unit limit if specified
-    if let Some(units) = compute_unit_limit {
-        instructions.push(ComputeBudgetInstruction::set_compute_unit_limit(units));
-    }
-
-    instructions.push(create_vault_transaction_create_instruction(
-        multisig_address,
-        &transaction_pda,
-        contributor_pubkey,
+    let instructions = [
+        create_vault_transaction_create_instruction(
+            multisig_address,
+            &transaction_pda,
+            contributor_pubkey,
+            fee_payer_pubkey,
+            vault_index,
+            transaction_message,
+        )?,
+        create_proposal_create_instruction(
+            multisig_address,
+            &proposal_pda,
+            contributor_pubkey,
+            fee_payer_pubkey,
+            transaction_index,
+        )?,
+    ];
+    let message = transaction::compile(
         fee_payer_pubkey,
-        vault_index,
-        transaction_message,
-    )?);
-    instructions.push(create_proposal_create_instruction(
-        multisig_address,
-        &proposal_pda,
-        contributor_pubkey,
-        fee_payer_pubkey,
-        transaction_index,
-    )?);
-
-    let message = Message::try_compile(fee_payer_pubkey, &instructions, &[], recent_blockhash)?;
+        &instructions,
+        recent_blockhash,
+        transaction::CREATE_PROPOSAL,
+    )?;
 
     Ok((message, transaction_pda, proposal_pda))
 }
@@ -778,10 +810,12 @@ pub fn create_vote_proposal_message(
         account_keys.to_account_metas(),
     );
 
-    let message =
-        Message::try_compile(fee_payer_pubkey, &[vote_instruction], &[], recent_blockhash)?;
-
-    Ok(message)
+    transaction::compile(
+        fee_payer_pubkey,
+        &[vote_instruction],
+        recent_blockhash,
+        transaction::VOTE_OR_EXECUTE,
+    )
 }
 
 /// Fetch proposal approvals count, parent threshold, and proposal status for a given proposal index.
@@ -1018,8 +1052,8 @@ pub fn create_feature_gate_transaction_message(
         crate::commands::TransactionKind::Revoke => {
             vec![feature_gate_program::revoke_pending_activation(&feature_id)]
         }
-        crate::commands::TransactionKind::Rekey => {
-            return Err(eyre::eyre!("Rekey is not a feature gate operation"));
+        crate::commands::TransactionKind::Rekey | crate::commands::TransactionKind::Upgrade(_) => {
+            return Err(eyre::eyre!("Expected a feature gate operation"));
         }
     };
 
@@ -1066,14 +1100,12 @@ pub fn create_execute_transaction_message(
         account_metas,
     );
 
-    let message = Message::try_compile(
+    transaction::compile(
         fee_payer_pubkey,
         &[execute_instruction],
-        &[],
         recent_blockhash,
-    )?;
-
-    Ok(message)
+        transaction::VOTE_OR_EXECUTE,
+    )
 }
 
 /// Create an execute message for a Squads config transaction at `transaction_index`.
@@ -1118,14 +1150,12 @@ pub fn create_execute_config_transaction_message(
         account_metas,
     );
 
-    let message = Message::try_compile(
+    transaction::compile(
         fee_payer_pubkey,
         &[execute_instruction],
-        &[],
         recent_blockhash,
-    )?;
-
-    Ok(message)
+        transaction::VOTE_OR_EXECUTE,
+    )
 }
 
 #[cfg(test)]
@@ -1133,6 +1163,205 @@ mod tests {
     use super::*;
     use crate::squads::CompiledInstruction;
     use borsh::BorshDeserialize;
+    use serde_json::{json, Value};
+    use solana_system_interface::instruction::transfer;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    /// Answers each request with the next scripted reply and records the methods called.
+    fn scripted_rpc(replies: Vec<Value>) -> (RpcClient, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&methods);
+        std::thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let body = loop {
+                    let read = stream.read(&mut chunk).unwrap();
+                    assert!(read > 0, "client closed before sending a full request");
+                    raw.extend_from_slice(&chunk[..read]);
+                    if let Some(body) = request_body(&raw) {
+                        break body;
+                    }
+                };
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let method = request["method"].as_str().unwrap().to_string();
+                recorded.lock().unwrap().push(method);
+                let reply = reply.to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    reply.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        (create_rpc_client(&url), methods)
+    }
+
+    fn request_body(raw: &[u8]) -> Option<Vec<u8>> {
+        let header_end = raw.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+        let headers = std::str::from_utf8(&raw[..header_end])
+            .ok()?
+            .to_ascii_lowercase();
+        let length: usize = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))?
+            .trim()
+            .parse()
+            .ok()?;
+        let body = raw.get(header_end..header_end + length)?;
+        Some(body.to_vec())
+    }
+
+    fn signed_transfer() -> VersionedTransaction {
+        let payer = Keypair::new();
+        let instruction = transfer(&payer.pubkey(), &Pubkey::new_unique(), 1);
+        let message = transaction::compile(
+            &payer.pubkey(),
+            &[instruction],
+            Hash::default(),
+            transaction::TRANSFER,
+        )
+        .unwrap();
+        transaction::sign(message, &[&payer as &dyn Signer]).unwrap()
+    }
+
+    fn result(value: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": 1, "result": value })
+    }
+
+    fn simulation_failed() -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {
+                "code": -32002,
+                "message": "Transaction simulation failed: custom program error: 0xbc4",
+                "data": {
+                    "err": { "InstructionError": [0, { "Custom": 3012 }] },
+                    "logs": ["Program log: AnchorError: AccountNotInitialized"]
+                }
+            }
+        })
+    }
+
+    fn confirmed() -> Value {
+        result(json!({
+            "context": { "slot": 100 },
+            "value": [{
+                "slot": 100,
+                "confirmations": 1,
+                "err": null,
+                "status": { "Ok": null },
+                "confirmationStatus": "confirmed"
+            }]
+        }))
+    }
+
+    #[test]
+    fn confirmation_returns_execution_slot_even_when_rpc_is_ahead() {
+        let tx = signed_transfer();
+        let signature = tx.signatures[0].to_string();
+        let mut reply = confirmed();
+        reply["result"]["context"]["slot"] = json!(105);
+        let (client, _) = scripted_rpc(vec![result(json!(signature)), reply]);
+        assert_eq!(
+            send_and_confirm_with_slot(&tx, &client).unwrap(),
+            (signature, 100)
+        );
+    }
+
+    #[test]
+    fn confirmation_timeout_preserves_signature_for_recovery_without_resending() {
+        let tx = signed_transfer();
+        let signature = tx.signatures[0];
+        let (client, methods) = scripted_rpc(vec![
+            result(json!(signature.to_string())),
+            result(json!({"context": {"slot": 99}, "value": [null]})),
+            confirmed(),
+        ]);
+
+        let error = send_and_confirm_with_timeout(&tx, &client, Duration::ZERO)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&signature.to_string()), "{error}");
+        assert!(error.contains("It may still land"), "{error}");
+        assert!(error.contains("before retrying"), "{error}");
+
+        // The operator can resolve the original signature after the timeout.
+        assert_eq!(
+            client.get_signature_status(&signature).unwrap(),
+            Some(Ok(()))
+        );
+        assert_eq!(
+            *methods.lock().unwrap(),
+            [
+                "sendTransaction",
+                "getSignatureStatuses",
+                "getSignatureStatuses"
+            ]
+        );
+    }
+
+    #[test]
+    fn simulation_failure_is_retried_until_the_node_catches_up() {
+        let transaction = signed_transfer();
+        let signature = transaction.signatures[0].to_string();
+        let (client, methods) = scripted_rpc(vec![
+            simulation_failed(),
+            simulation_failed(),
+            result(json!(signature)),
+            confirmed(),
+        ]);
+
+        let sent = send_and_confirm_transaction(&transaction, &client).unwrap();
+
+        assert_eq!(sent, signature);
+        assert_eq!(
+            *methods.lock().unwrap(),
+            [
+                "sendTransaction",
+                "sendTransaction",
+                "sendTransaction",
+                "getSignatureStatuses"
+            ]
+        );
+    }
+
+    #[test]
+    fn simulation_failure_that_persists_is_reported() {
+        let replies = vec![simulation_failed(); MAX_PREFLIGHT_RETRIES + 2];
+        let (client, methods) = scripted_rpc(replies);
+
+        let err = send_and_confirm_transaction(&signed_transfer(), &client)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("-32002"), "got: {err}");
+        assert_eq!(methods.lock().unwrap().len(), MAX_PREFLIGHT_RETRIES + 1);
+    }
+
+    #[test]
+    fn other_send_errors_are_not_retried() {
+        let rejected = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": { "code": -32602, "message": "Invalid params" }
+        });
+        let (client, methods) = scripted_rpc(vec![rejected.clone(), rejected]);
+
+        let err = send_and_confirm_transaction(&signed_transfer(), &client)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("-32602"), "got: {err}");
+        assert_eq!(methods.lock().unwrap().len(), 1);
+    }
 
     fn create_test_transaction_message() -> TransactionMessage {
         use crate::feature_gate_program::activate_feature_funded;
@@ -1451,7 +1680,6 @@ mod tests {
         let transaction_message = create_test_transaction_message();
         let transaction_index = 1u64;
         let vault_index = 0u8;
-        let priority_fee = Some(5000u32);
 
         // Test message creation
         let result = create_transaction_and_proposal_message(
@@ -1461,8 +1689,6 @@ mod tests {
             transaction_index,
             vault_index,
             transaction_message,
-            priority_fee,
-            Some(200000u32), // compute_unit_limit
             recent_blockhash,
         );
 
@@ -1475,46 +1701,23 @@ mod tests {
         assert_eq!(transaction_pda, expected_transaction_pda);
         assert_eq!(proposal_pda, expected_proposal_pda);
 
-        // Verify message has the right number of instructions
-        // Should have 4: priority fee + compute unit limit + create transaction + create proposal
-        assert_eq!(message.instructions.len(), 4);
+        // The budget is in the v1 header. Only the two Squads instructions remain.
+        assert_eq!(message.instructions.len(), 2);
+        assert_eq!(message.config.priority_fee, Some(1_500));
+        assert_eq!(message.config.compute_unit_limit, Some(300_000));
+        assert_eq!(message.lifetime_specifier, recent_blockhash);
+        for ix in &message.instructions {
+            assert_eq!(
+                message.account_keys[ix.program_id_index as usize],
+                SQUADS_MULTISIG_PROGRAM_ID
+            );
+        }
 
         // Verify the fee payer is set correctly
         assert_eq!(message.account_keys[0], fee_payer_pubkey);
 
         // Verify PDAs are not the same
         assert_ne!(transaction_pda, proposal_pda);
-    }
-
-    #[test]
-    fn test_create_transaction_and_proposal_message_no_priority_fee() {
-        let multisig_address = Pubkey::new_unique();
-        let fee_payer_pubkey = Pubkey::new_unique();
-        let contributor_pubkey = Pubkey::new_unique();
-        let recent_blockhash = Hash::default(); // Use default hash for testing
-
-        let transaction_message = create_test_transaction_message();
-        let transaction_index = 1u64;
-        let vault_index = 0u8;
-
-        // Test message creation without priority fee
-        let result = create_transaction_and_proposal_message(
-            &fee_payer_pubkey,
-            &contributor_pubkey,
-            &multisig_address,
-            transaction_index,
-            vault_index,
-            transaction_message,
-            None, // No priority fee
-            None, // No compute unit limit
-            recent_blockhash,
-        );
-
-        assert!(result.is_ok());
-        let (message, _transaction_pda, _proposal_pda) = result.unwrap();
-
-        // Should have 2 instructions: create transaction + create proposal (no priority fee)
-        assert_eq!(message.instructions.len(), 2);
     }
 
     #[test]
