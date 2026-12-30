@@ -187,6 +187,7 @@ pub fn feature_action_warnings(v: &FeatureVerification, kind: TransactionKind) -
         }
         // Rekey is a config transaction on the multisig itself, not an
         // operation on the feature account, so it has no feature-state warnings.
+        TransactionKind::Upgrade(_) => return warnings,
         TransactionKind::Rekey => {}
     }
     if let FeatureGateStatus::Unexpected { owner, data_len } = v.status {
@@ -225,7 +226,7 @@ pub fn verify_squads_program(rpc: &RpcClient) -> Result<ProgramAuthenticity> {
         .get_account(&programdata_address)
         .map_err(|e| eyre!("failed to fetch Squads programdata account: {}", e))?;
 
-    let (upgrade_authority, elf) = parse_programdata(&programdata.data)?;
+    let (_, upgrade_authority, elf) = parse_programdata(&programdata.data)?;
     let on_chain_hash = program_hash(elf);
 
     Ok(ProgramAuthenticity {
@@ -458,9 +459,8 @@ pub fn config_fingerprint(ms: &Multisig) -> String {
     )
 }
 
-/// Parse an upgradeable-loader ProgramData account into its upgrade authority
-/// and the ELF that follows the fixed-size metadata header.
-fn parse_programdata(data: &[u8]) -> Result<(Option<Pubkey>, &[u8])> {
+/// Return the deployment slot, upgrade authority and bytes after the fixed header.
+pub(crate) fn parse_programdata(data: &[u8]) -> Result<(u64, Option<Pubkey>, &[u8])> {
     if data.len() < PROGRAMDATA_HEADER_LEN {
         return Err(eyre!(
             "programdata account too small: {} bytes (expected at least {})",
@@ -489,12 +489,13 @@ fn parse_programdata(data: &[u8]) -> Result<(Option<Pubkey>, &[u8])> {
             ))
         }
     };
-    Ok((upgrade_authority, &data[PROGRAMDATA_HEADER_LEN..]))
+    let slot = u64::from_le_bytes(data[4..12].try_into()?);
+    Ok((slot, upgrade_authority, &data[PROGRAMDATA_HEADER_LEN..]))
 }
 
 /// Hash a program ELF the way `solana-verify` does: sha256 over the bytes with
 /// trailing zero padding removed.
-fn program_hash(elf: &[u8]) -> String {
+pub(crate) fn program_hash(elf: &[u8]) -> String {
     let trimmed = trim_trailing_zeros(elf);
     hex_lower(&solana_sha256_hasher::hash(trimmed).to_bytes())
 }
@@ -845,7 +846,7 @@ mod tests {
         // tag 0 -> immutable (None)
         let mut immutable = vec![0u8; PROGRAMDATA_HEADER_LEN + 4];
         immutable[0] = 3;
-        let (auth, elf) = parse_programdata(&immutable).unwrap();
+        let (_, auth, elf) = parse_programdata(&immutable).unwrap();
         assert_eq!(auth, None);
         assert_eq!(elf.len(), 4);
 
@@ -855,7 +856,7 @@ mod tests {
         mutable[12] = 1;
         let key = Pubkey::new_unique();
         mutable[13..45].copy_from_slice(key.as_ref());
-        let (auth, _) = parse_programdata(&mutable).unwrap();
+        let (_, auth, _) = parse_programdata(&mutable).unwrap();
         assert_eq!(auth, Some(key));
     }
 

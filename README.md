@@ -1,6 +1,6 @@
 # Feature Gate Multisig Tool
 
-CLI tool for creating and managing Solana feature gate multisigs using the Squads protocol. Enables collective governance over Solana feature activations and revocations.
+Manage Solana feature gates and upgrade existing programs with Squads multisigs.
 
 ## Installation
 
@@ -10,6 +10,10 @@ version and checksum.
 
 Requires a Rust toolchain ([rustup](https://rustup.rs)), and `libudev-dev` +
 `pkg-config` on Linux (for hardware-wallet support).
+
+The CLI signs Solana v1 transactions only. Confirm that your RPC and signer
+support v1 before switching. Pending Squads proposals keep their addresses,
+indices and votes.
 
 To check hardware-wallet support in your build: any command against a
 `usb://ledger` fee payer with no device plugged in must fail with "no device
@@ -55,10 +59,71 @@ feature-gate-multisig-tool config
 | `create` | Create a new feature gate multisig with an activation proposal |
 | `show <address>` | Display multisig details, members, and proposal status |
 | `verify <address>` | Check program authenticity, feature state and owners on every configured network |
-| `propose` / `approve` / `reject` / `execute` | Act on a proposal non-interactively |
+| `propose` / `approve` / `reject` / `execute` | Create or act on a proposal |
 | `check-signer` | Confirm a keypair (including `usb://ledger`) can act on a multisig; signs nothing |
 | `config` | Show saved configuration |
 | `interactive` | Launch interactive menu (default) |
+
+### Choose a vanity address
+
+Use `create` to match the feature gate ID (vault 0), the multisig address,
+or both. Start with short patterns. Each extra character can make the search
+much slower, especially when matching both addresses.
+
+```bash
+feature-gate-multisig-tool create --feature-gate-starts-with Feat
+feature-gate-multisig-tool create --multisig-starts-and-ends-with An:za
+feature-gate-multisig-tool create --feature-gate-starts-with Fe --multisig-starts-with An
+```
+
+| Match | Feature gate ID | Multisig address |
+|---|---|---|
+| Prefix | `--feature-gate-starts-with` | `--multisig-starts-with` |
+| Suffix | `--feature-gate-ends-with` | `--multisig-ends-with` |
+| Both ends (`PREFIX:SUFFIX`) | `--feature-gate-starts-and-ends-with` | `--multisig-starts-and-ends-with` |
+
+Patterns use Base58 and are case-sensitive unless you pass `--ignore-case`.
+Multiple patterns for the same address are alternatives. When you specify
+both addresses, each must match one of its patterns. Omit the count used by
+`solana-keygen grind`. The search stops at the first matching pair.
+
+The search runs locally. Use `--num-threads N` to limit CPU usage or Ctrl+C
+to cancel. All networks in the same run share the matching addresses.
+Always verify the full addresses before signing.
+
+### Reuse addresses across runs
+
+By default, `create` keeps the creation key in memory and generates new
+addresses each run. To keep the addresses, use a dedicated Solana keypair
+file in a private directory. Anyone with this file can create the multisig
+on a cluster where it does not yet exist. Keep it separate from the fee
+payer and member keys.
+
+```bash
+feature-gate-multisig-tool create --create-keypair ~/.config/solana/gate.json --feature-gate-starts-with Fe
+feature-gate-multisig-tool create --create-keypair ~/.config/solana/gate.json
+```
+
+If the file is missing, the CLI saves the key before deployment. **Check
+the path on retries.** A typo can generate new addresses. An existing file
+must match any supplied vanity patterns. The CLI never overwrites it.
+On Unix, the file must be accessible only to its owner (`chmod 600`).
+
+Select all clusters before signing. `create` checks existing multisigs and
+requires a fee payer balance of at least 0.05 SOL on each cluster that needs
+a new deployment. A governance mismatch or failed balance check stops the
+whole run before signing.
+
+`create` skips matching deployments after checking activation proposal #1
+and vault funding. It reports partial deployments without changing them.
+If a cluster is unreachable during the multisig check, the CLI continues
+on other clusters only when you supplied `--create-keypair`. Any failed
+cluster gives a non-zero exit code. Check on-chain state before retrying.
+
+The Initiate-only setup key remains temporary. Deploying to a new cluster
+in a later run gives it a different setup member. `create` allows this
+difference. `show` reports it and `verify` exits non-zero when comparing
+those clusters.
 
 ### Before an activation: check every signer
 
@@ -92,14 +157,80 @@ your config. With neither it says so, and fails on mainnet. Keep config
 `members` equal to the agreed signer set and `verify` catches a swapped, added,
 or removed owner.
 
-`propose`, `approve`, `reject`, and `execute` print the action, multisig,
-feature gate, and network before signing; `--yes` does not suppress this. They
-also refuse up front when the proposal's status or staleness means the action
-cannot succeed.
+`--yes` keeps the signing summary visible and takes the default answer at
+each prompt. Rekeying a multisig requires explicit confirmation.
 
-`--yes` resolves each confirmation to its default answer. It does not force an
-action through: a proposal this tool cannot classify, and any config change
-(membership or threshold), abort under `--yes` and need an interactive decision.
+If the CLI can authenticate a Squads transaction but cannot verify its action,
+you can only reject it. Use the interactive **Reject** option to review the
+multisig and proposal index without supplying a feature type. The CLI refuses
+even a rejection if it cannot authenticate the transaction or proposal.
+
+## Program upgrades
+
+Use an existing Squads multisig. Its vault 0 must hold both the program
+upgrade authority and the buffer authority. Upload the binary with
+`solana program write-buffer`. Check the vault address with `show` before
+transferring buffer authority with `solana program set-buffer-authority`.
+
+Obtain the expected program ID and program hash independently of the proposal.
+On a trusted build machine, run the following command on the reviewed release.
+
+```bash
+solana-verify get-executable-hash "$RELEASE_SO"
+```
+
+Take the printed digest to the signing device as `SHA256`. The CLI follows
+`solana-verify` and ignores trailing zero bytes when hashing the buffer and
+the deployed program. A raw `sha256sum` checksum can differ.
+
+```bash
+feature-gate-multisig-tool propose --kind upgrade --multisig "$MULTISIG" \
+  --program-id "$PROGRAM_ID" --buffer "$BUFFER" --sha256 "$SHA256"
+
+# Use the proposal index reported by show. Execute once the threshold is met.
+feature-gate-multisig-tool approve --kind upgrade --multisig "$MULTISIG" \
+  --program-id "$PROGRAM_ID" --index "$INDEX" --sha256 "$SHA256"
+
+feature-gate-multisig-tool execute --kind upgrade --multisig "$MULTISIG" \
+  --program-id "$PROGRAM_ID" --index "$INDEX" --sha256 "$SHA256"
+```
+
+For a parent vote, add `--voting-key "$PARENT"` to the child command.
+To resume, use the **parent** multisig and its proposal index with your own
+voting key. Keep the same program ID and digest. The original proposer must
+execute the parent transaction that creates the child proposal to pay rent.
+Any authorized executor can finish the subsequent votes and execution.
+
+Upgrades require explicit confirmation and refuse `--yes`. Rejection and
+parent votes that only authorize rejection work without a hash, even if the
+buffer is gone.
+
+```bash
+feature-gate-multisig-tool reject --kind upgrade --multisig "$MULTISIG" \
+  --program-id "$PROGRAM_ID" --index "$INDEX"
+```
+
+The CLI rechecks the live buffer through your RPC just before signing the
+execution transaction. The
+[loader-v3 upgrade](https://solana.com/developers/docs/core/programs/program-deployment)
+instruction names the buffer by address. It cannot enforce the digest on chain.
+Use a trusted RPC and keep the buffer unchanged through execution. Excess
+rent goes to vault 0.
+
+After the upgrade transaction confirms, the CLI checks that the deployed
+program hash matches `--sha256`, vault 0 still holds authority, and the
+deployment slot matches the transaction slot. It allows a lagging RPC
+30 seconds to catch up.
+
+If confirmation times out, the upgrade may still land and the CLI skips
+deployment verification. Check the printed signature before retrying.
+If deployment verification fails, the upgrade has already executed.
+In either case, once you confirm execution, compare the deployed hash
+with `$SHA256` on the same cluster.
+
+```bash
+solana-verify get-program-hash --url "$RPC_URL" "$PROGRAM_ID"
+```
 
 ## Interactive Mode
 
@@ -107,29 +238,31 @@ action through: a proposal this tool cannot classify, and any config change
 
 The interactive menu provides:
 - **Create new feature gate multisig** - guided setup with member collection
-- **Show / Verify feature gate multisig** - inspect any address
-- **Proposal Actions (Approve/Reject/Execute/Rekey/Revoke)** - act on proposals
+- **Show multisig details** - inspect a Squads multisig and its proposals
+- **Verify feature gate multisig** - check a feature gate across networks
+- **Proposal Actions (Create/Approve/Reject/Execute)** - act on proposals
 - **Show configuration** - view saved settings
 
 ### Proposal Actions
 
-Choosing **Create (Activate / Revoke / Rekey)** asks which transaction type:
+Choose **Create** to select an action.
 
 | Type | Effect |
 |---|---|
+| Upgrade Program | deploy a prepared loader-v3 buffer to an existing program |
 | Activate Feature Gate | queue a feature for activation at the next epoch boundary |
 | Revoke Feature Gate | close a **pending** activation and burn its lamports to the incinerator |
 | Rekey Multisig | **irreversible**: replaces every member with an unsignable dummy and sets threshold 1, so no proposal can ever pass again |
 
-Approve, Reject and Execute act on proposals that already exist. The
-interactive picker reads each proposal's kind from its on-chain transaction;
-the CLI subcommands still require `--kind`, and refuse to act when it does not
-match the on-chain transaction, so an existing proposal cannot be mislabelled
-either way.
+Approve, Reject and Execute act on existing proposals. The interactive picker
+reads the action from the on-chain transaction. The CLI subcommands require
+`--kind` and check it against recognized actions. For unsupported actions,
+the CLI warns that it cannot verify the supplied type and requires explicit
+confirmation of the rejection.
 
 ## Proposal Structure
 
-When a multisig is created, one proposal is automatically generated:
+The feature gate `create` command generates one proposal automatically.
 
 | Index | Type | Purpose |
 |-------|------|---------|
@@ -175,6 +308,15 @@ proposal, approve it, execute it - and only the execute reaches the child. So on
 activation is six, and a revoke drill is fifteen. The CLI prompts for all three
 in sequence; interrupting between them leaves a half-finished parent proposal
 and the child untouched.
+
+To act on an existing parent proposal, use the parent's address and proposal
+index with the child's `--kind`. Check both multisig addresses and proposal
+indices before confirming. These commands require explicit confirmation and
+abort under `--yes`.
+
+For an unsupported child action, use the interactive menu. Parent members
+can approve and execute a verified vote to **reject** that child proposal.
+This authorizes only the rejection. The CLI supports two multisig levels.
 
 The CLI will display the required PDA if misconfigured. See [Parent Multisig Voting workflow](docs/WORKFLOWS.md#3-activating-a-feature-parent-multisig-voting) for detailed steps.
 
@@ -239,16 +381,9 @@ cargo test
 make test-surfpool
 ```
 
-### E2E Setup
-
-```bash
-# Install surfpool
-curl -sL https://run.surfpool.run/ | bash
-# Or: brew install txtx/taps/surfpool
-
-# Run tests
-make test-surfpool
-```
+Use the [Surfpool release pinned in CI](.github/workflows/ci.yml). The upgrade
+tests use the associated token program bundled with that release as the
+upgrade binary and check its SHA-256.
 
 ## License
 
